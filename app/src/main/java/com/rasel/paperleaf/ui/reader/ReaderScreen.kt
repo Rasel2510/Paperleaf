@@ -79,6 +79,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -396,7 +398,11 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
                     onColor = { color = it },
                     onHighlight = {
                         scope.launch {
-                            if (runCatching { state.highlightSelection(color) }.getOrDefault(false)) toast("Highlight saved")
+                            when (runCatching { state.highlightSelection(color) }.getOrDefault(ReaderState.Highlighted.No)) {
+                                ReaderState.Highlighted.WithWord -> toast("Highlighted · word saved for review")
+                                ReaderState.Highlighted.Yes -> toast("Highlight saved")
+                                ReaderState.Highlighted.No -> Unit
+                            }
                         }
                     },
                     onSave = {
@@ -404,6 +410,7 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
                         scope.launch { runCatching { state.saveSelectedWord() }.onFailure { toast("Could not save the word.") } }
                     },
                     onSpeak = { state.selectedText()?.let { aloud.say(it) } },
+                    onSpeakMeaning = { aloud.say(it) },
                     onCopy = {
                         state.selectedText()?.let { text ->
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -555,6 +562,7 @@ private fun SelectionBar(
     onHighlight: () -> Unit,
     onSave: () -> Unit,
     onSpeak: () -> Unit,
+    onSpeakMeaning: (String) -> Unit,
     onCopy: () -> Unit,
 ) {
     val p = LocalPalette.current
@@ -562,26 +570,38 @@ private fun SelectionBar(
         Modifier
             .fillMaxWidth()
             .background(p.paper)
+            // A tap that misses a button stays here: it would reach the page
+            // below, which takes a tap as "done with the selection".
+            .pointerInput(Unit) { detectTapGestures { } }
             .navigationBarsPadding(),
     ) {
         Box(Modifier.fillMaxWidth().height(2.dp).background(p.ink))
         Column(Modifier.padding(start = 16.dp, top = 8.dp, end = 4.dp, bottom = 14.dp)) {
             state.lookup?.let { lookup ->
-                Column(Modifier.padding(top = 6.dp, end = 12.dp, bottom = 6.dp)) {
+                Column(Modifier.padding(top = 6.dp, end = 4.dp, bottom = 6.dp)) {
                     Text(lookup.word, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        when {
-                            lookup.loading -> "Looking up…"
-                            lookup.meaning != null -> lookup.meaning
-                            else -> lookup.missing ?: "No meaning found for “${lookup.word}”."
-                        },
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            color = if (lookup.meaning == null) p.ink.copy(alpha = 0.6f) else p.ink,
-                        ),
-                    )
+                    Row(verticalAlignment = Alignment.Top) {
+                        Text(
+                            when {
+                                lookup.loading -> "Looking up…"
+                                lookup.meaning != null -> lookup.meaning
+                                else -> lookup.missing ?: "No meaning found for “${lookup.word}”."
+                            },
+                            Modifier.weight(1f).padding(top = 4.dp),
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                color = if (lookup.meaning == null) p.ink.copy(alpha = 0.6f) else p.ink,
+                            ),
+                        )
+                        // The meaning read aloud (the row's speaker reads the word itself).
+                        lookup.meaning?.let { meaning ->
+                            IconButton(onClick = { onSpeakMeaning(meaning) }) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, "Read the meaning aloud", Modifier.size(20.dp), tint = p.ink)
+                            }
+                        }
+                    }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {

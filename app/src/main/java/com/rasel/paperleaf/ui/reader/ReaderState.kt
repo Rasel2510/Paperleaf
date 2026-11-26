@@ -467,14 +467,30 @@ class ReaderState(val book: Book, startPage: Int?, val doc: PdfDoc, private val 
         }
     }
 
-    suspend fun highlightSelection(color: Int): Boolean {
-        val s = selection ?: return false
-        val text = selectedText() ?: return false
+    enum class Highlighted { No, Yes, WithWord }
+
+    /**
+     * Highlights the selection. One word on its own is mostly a word not known
+     * yet: it also goes on the review list, with its meaning (not again when
+     * this book has it already; not a name or another word the dictionary
+     * does not have, as a card without a meaning teaches nothing).
+     */
+    suspend fun highlightSelection(color: Int): Highlighted {
+        val s = selection ?: return Highlighted.No
+        val text = selectedText() ?: return Highlighted.No
         val rects = selectedRects()
-        if (rects.isEmpty()) return false
+        if (rects.isEmpty()) return Highlighted.No
+        val single = Dictionary.lookupWord(text)
+        val shown = lookup?.takeIf { it.word == single }?.meaning
         App.repo.addHighlight(book.id, s.page, text, color, "Paperleaf Reader highlight ${book.id}-${System.nanoTime()}", rects)
         clearSelection()
-        return true
+        if (single == null) return Highlighted.Yes
+        if (App.repo.words(book.id).any { it.word.equals(single, ignoreCase = true) }) return Highlighted.Yes
+        val meaning = meanings[single.lowercase()] ?: shown
+            ?: (Dictionary.define(single) as? Dictionary.Result.Found)?.meaning?.also { meanings[single.lowercase()] = it }
+            ?: return Highlighted.Yes
+        App.repo.addWord(book.id, s.page, single, meaning)
+        return Highlighted.WithWord
     }
 
     suspend fun saveSelectedWord(): Boolean {
