@@ -32,7 +32,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoStories
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -167,6 +166,7 @@ fun LibraryScreen(open: (Screen) -> Unit) {
                 Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More", tint = p.ink) }
                     DropdownMenu(menu, onDismissRequest = { menu = false }, containerColor = p.card) {
+                        MenuItem(if (due > 0) "Review words ($due)" else "Review words") { menu = false; open(Screen.Review) }
                         MenuItem("Reading stats") { menu = false; open(Screen.Stats) }
                         MenuItem("Back up library") {
                             menu = false
@@ -183,15 +183,6 @@ fun LibraryScreen(open: (Screen) -> Unit) {
                     }
                 }
             }
-            // Word review, in reach at the top, with how many words wait for it.
-            RetroButton(
-                label = if (due > 0) "Review words · $due due" else "Review words",
-                onClick = { open(Screen.Review) },
-                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 23.dp, bottom = 14.dp),
-                icon = Icons.Default.Star,
-                color = Poster.teal,
-                foreground = Poster.onDark,
-            )
             Box(Modifier.fillMaxWidth().height(2.dp).background(p.ink))
             if (busy) {
                 LinearProgressIndicator(
