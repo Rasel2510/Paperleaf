@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -125,9 +126,12 @@ val HighlightColors = com.rasel.paperleaf.core.highlightPalette
 @Composable
 fun ReaderScreen(book: Book, startPage: Int?, onClose: () -> Unit) {
     val toast = LocalToast.current
-    val doc = remember(book.id) { runCatching { PdfDoc.open(File(book.filePath)) }.getOrNull() }
+    val cacheDir = LocalContext.current.cacheDir
+    val doc = remember(book.id) { runCatching { PdfDoc.open(File(book.filePath), File(cacheDir, "page-text")) }.getOrNull() }
     if (doc == null || doc.pageCount == 0) {
         LaunchedEffect(Unit) {
+            // Opened but empty: its file is let go of here (the reader never takes it).
+            doc?.close()
             toast("Could not open this PDF.")
             onClose()
         }
@@ -323,19 +327,39 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
             enter = slideInVertically { -it } + fadeIn(),
             exit = slideOutVertically { -it } + fadeOut(),
         ) {
-            Column(Modifier.fillMaxWidth().background(p.paper).statusBarsPadding()) {
-                Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Floating over the page, the page showing around them: the back button
+            // on its own at the left, the other buttons in a pill at the right (only
+            // as wide as they are). Searching, one wide pill holds the search field.
+            // Buttons of 40dp (not Material's 48) keep the pill slim; the search
+            // field's buttons keep the full size.
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.material3.LocalMinimumInteractiveComponentSize provides if (state.searching) 48.dp else 40.dp,
+            ) {
+            Row(
+                Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!state.searching) {
+                    RetroBox(radius = 20.dp, shadow = 3.dp) {
+                        IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = p.ink, modifier = Modifier.size(20.dp)) }
+                    }
+                    Spacer(Modifier.weight(1f).widthIn(min = 8.dp))
+                }
+                RetroBox(if (state.searching) Modifier.fillMaxWidth() else Modifier, radius = 20.dp, shadow = 3.dp) {
+                Row(
+                    (if (state.searching) Modifier.fillMaxWidth().height(48.dp) else Modifier.height(40.dp)).padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     if (state.searching) {
                         SearchBar(state, query, { query = it })
                     } else {
-                        IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = p.ink) }
-                        Spacer(Modifier.weight(1f))
                         val marked = state.page in state.bookmarks
                         IconButton(onClick = { state.toggleBookmark() }) {
                             Icon(
                                 if (marked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                                 "Bookmark page",
                                 tint = if (marked) Poster.terracotta else p.ink,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
                         IconButton(onClick = { if (aloud.reading) aloud.stop() else readAloud() }) {
@@ -343,9 +367,10 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
                                 Icons.Default.RecordVoiceOver,
                                 "Read aloud",
                                 tint = if (aloud.reading) Poster.teal else p.ink,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        IconButton(onClick = { state.searching = true; chrome = true }) { Icon(Icons.Default.Search, "Search in book", tint = p.ink) }
+                        IconButton(onClick = { state.searching = true; chrome = true }) { Icon(Icons.Default.Search, "Search in book", tint = p.ink, modifier = Modifier.size(20.dp)) }
                         // One page or two, without the phone's auto-rotate (zoom is a pinch).
                         IconButton(onClick = {
                             App.prefs.setOrientation(
@@ -357,11 +382,12 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
                                 Icons.Default.ScreenRotation,
                                 if (state.spread) "One page (upright)" else "Two pages (sideways)",
                                 tint = p.ink,
+                                modifier = Modifier.size(20.dp),
                             )
                         }
-                        IconButton(onClick = { notes = true }) { Icon(Icons.AutoMirrored.Filled.ListAlt, "Highlights, bookmarks, words", tint = p.ink) }
+                        IconButton(onClick = { notes = true }) { Icon(Icons.AutoMirrored.Filled.ListAlt, "Highlights, bookmarks, words", tint = p.ink, modifier = Modifier.size(20.dp)) }
                         Box {
-                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More", tint = p.ink) }
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More", tint = p.ink, modifier = Modifier.size(20.dp)) }
                             DropdownMenu(menu, { menu = false }, containerColor = p.card) {
                                 @Composable
                                 fun item(label: String, action: () -> Unit) = DropdownMenuItem(
@@ -385,7 +411,8 @@ private fun Reader(state: ReaderState, onClose: () -> Unit) {
                         }
                     }
                 }
-                Box(Modifier.fillMaxWidth().height(2.dp).background(p.ink))
+                }
+            }
             }
         }
 

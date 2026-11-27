@@ -152,6 +152,7 @@ class Library(private val context: Context, private val repo: Repository) {
         writing.withLock {
             withContext(Dispatchers.IO) {
                 val source = Uri.parse(book.sourceUri ?: return@withContext SaveResult.Failed)
+                restoreInterruptedSaves()
                 val path = if (source.scheme == "file") source.path else realPath(source)
                 val temp = File(context.cacheDir, "highlights-${book.id}.pdf")
                 try {
@@ -161,11 +162,7 @@ class Library(private val context: Context, private val repo: Repository) {
                         val ok = runCatching {
                             // Made aside first: the book is only overwritten once the new file is complete.
                             file.inputStream().use { input -> temp.outputStream().use { doc.writeAnnotated(highlights, it, from = input) } }
-                            if (hasFileAccess()) {
-                                file.outputStream().use { out -> temp.inputStream().use { it.copyTo(out) } }
-                            } else {
-                                writeTo(source, temp)
-                            }
+                            replaceSafely(book.id, if (hasFileAccess()) path else source.toString(), temp)
                         }.onFailure { Log.w(TAG, "could not save highlights into $path", it) }.isSuccess
                         if (ok) MediaScannerConnection.scanFile(context, arrayOf(path), arrayOf("application/pdf"), null)
                         return@withContext if (ok) SaveResult.Saved else if (hasFileAccess()) SaveResult.Failed else SaveResult.NeedsFileAccess
@@ -175,7 +172,7 @@ class Library(private val context: Context, private val repo: Repository) {
                         context.contentResolver.openInputStream(source)!!.use { input ->
                             temp.outputStream().use { doc.writeAnnotated(highlights, it, from = input) }
                         }
-                        writeTo(source, temp)
+                        replaceSafely(book.id, source.toString(), temp)
                     }.onFailure { Log.w(TAG, "could not save highlights into $source", it) }
                         // Without "All files access" the file's place may be hidden: with it, it may be found.
                         .fold({ SaveResult.Saved }, { if (hasFileAccess()) SaveResult.Failed else SaveResult.NeedsFileAccess })
@@ -195,8 +192,81 @@ class Library(private val context: Context, private val repo: Repository) {
             FileOutputStream(pfd.fileDescriptor).use { out ->
                 out.channel.truncate(0)
                 from.inputStream().use { it.copyTo(out) }
+                out.fd.sync()
             }
         }
+    }
+
+    // The user's own PDF is overwritten in place, so a stop half way (the app
+    // closed, the phone off, storage full) must not cost them the book: a copy
+    // of it is kept until the new one is fully written and checked, and put
+    // back if that never happened.
+
+    private val backups: File get() = File(context.filesDir, "pdf-backup").apply { mkdirs() }
+
+    /** [target]: a path on the phone ("/…") or a content URI. */
+    private fun openTarget(target: String): InputStream =
+        if (target.startsWith("/")) File(target).inputStream()
+        else context.contentResolver.openInputStream(Uri.parse(target)) ?: throw java.io.FileNotFoundException(target)
+
+    private fun sizeOf(target: String): Long =
+        if (target.startsWith("/")) File(target).length()
+        else context.contentResolver.openFileDescriptor(Uri.parse(target), "r")!!.use { it.statSize }
+
+    private fun overwrite(target: String, from: File) {
+        if (target.startsWith("/")) {
+            FileOutputStream(File(target)).use { out ->
+                from.inputStream().use { it.copyTo(out) }
+                out.fd.sync()
+            }
+        } else {
+            writeTo(Uri.parse(target), from)
+        }
+    }
+
+    /** Puts [target]'s content to [from]'s, keeping a copy of the old one until it is done. */
+    private fun replaceSafely(bookId: Long, target: String, from: File) {
+        val copy = File(backups, "$bookId.pdf")
+        val where = File(backups, "$bookId.target")
+        openTarget(target).use { input -> FileOutputStream(copy).use { input.copyTo(it); it.fd.sync() } }
+        // Written once the copy is complete: only then does a copy count for restoring.
+        where.writeText(target)
+        try {
+            overwrite(target, from)
+            check(sizeOf(target) == from.length()) { "written file has the wrong size" }
+        } catch (e: Throwable) {
+            if (runCatching { overwrite(target, copy) }.isSuccess) { where.delete(); copy.delete() }
+            throw e
+        }
+        where.delete()
+        copy.delete()
+    }
+
+    /**
+     * Books whose saving was cut off (the app stopped half way) get their
+     * old content back. Run when the app starts and before each save.
+     */
+    fun restoreInterruptedSaves() {
+        for (where in backups.listFiles { f -> f.name.endsWith(".target") }.orEmpty()) {
+            val copy = File(backups, where.name.removeSuffix(".target") + ".pdf")
+            val target = runCatching { where.readText() }.getOrNull()
+            if (target == null || !copy.exists()) { where.delete(); copy.delete(); continue }
+            if (runCatching { overwrite(target, copy) }.isSuccess && runCatching { sizeOf(target) }.getOrNull() == copy.length()) {
+                Log.w(TAG, "restored $target after an interrupted save")
+                where.delete()
+                copy.delete()
+            }
+        }
+        // A copy without its target note: the copy itself was cut off; the book was not touched.
+        for (copy in backups.listFiles { f -> f.name.endsWith(".pdf") }.orEmpty()) {
+            if (!File(backups, copy.name.removeSuffix(".pdf") + ".target").exists()) copy.delete()
+        }
+    }
+
+    /** Forgets the saved page texts of [book] (once it is off the shelf). */
+    fun forgetPageText(book: Book) {
+        val prefix = File(book.filePath).nameWithoutExtension + "-"
+        File(context.cacheDir, "page-text").listFiles { f -> f.name.startsWith(prefix) }?.forEach { it.deleteRecursively() }
     }
 
     /** One save into a file at a time. */

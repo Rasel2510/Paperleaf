@@ -206,8 +206,15 @@ class ReaderState(val book: Book, startPage: Int?, val doc: PdfDoc, private val 
     suspend fun pageText(page: Int): PageText {
         texts[page]?.let { return it }
         val text = withContext(Dispatchers.IO) { doc.text(page - 1) }
-        texts[page] = text
+        keep(page, text)
         return text
+    }
+
+    // Only the pages near the one open stay in memory (read aloud goes through
+    // a whole book; the PDF keeps the rest in small files).
+    private fun keep(page: Int, text: PageText) {
+        texts[page] = text
+        if (texts.size > 8) texts.keys.filter { abs(it - this@ReaderState.page) > 3 }.forEach { texts.remove(it) }
     }
 
     private fun loadText(page: Int, then: ((PageText) -> Unit)? = null) {
@@ -215,8 +222,7 @@ class ReaderState(val book: Book, startPage: Int?, val doc: PdfDoc, private val 
         texts[page]?.let { then?.invoke(it); return }
         scope.launch {
             val text = withContext(Dispatchers.IO) { doc.text(page - 1) }
-            texts[page] = text
-            if (texts.size > 8) texts.keys.filter { abs(it - this@ReaderState.page) > 3 }.forEach { texts.remove(it) }
+            keep(page, text)
             then?.invoke(text)
         }
     }

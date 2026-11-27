@@ -6,6 +6,7 @@ import com.rasel.paperleaf.core.Prefs
 import com.rasel.paperleaf.data.Db
 import com.rasel.paperleaf.data.Repository
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import kotlinx.coroutines.launch
 
 /** Holds the app-wide services; screens reach them through [App]. */
 class PaperleafApp : Application() {
@@ -15,6 +16,8 @@ class PaperleafApp : Application() {
         App.prefs = Prefs(this)
         App.repo = Repository(Db(this))
         App.library = Library(this, App.repo)
+        // A save into a book's own PDF that was cut off last time: give the book back.
+        App.background.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { App.library.restoreInterruptedSaves() } }
     }
 }
 

@@ -8,6 +8,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.util.SizeF
 import com.rasel.paperleaf.data.Highlight
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.graphics.color.PDColor
@@ -31,26 +32,46 @@ data class PdfMark(val page: Int, val rects: List<RectF>, val color: Int, val su
  * (from the top-left corner). Spaces and line breaks the text extraction
  * inserts have no box.
  */
-class PageText(val text: String, private val boxes: List<RectF?>, private val lines: IntArray) {
-    val length: Int get() = text.length
+class PageText private constructor(
+    val text: String,
+    /** Four numbers per character (left, top, right, bottom); NaN: no box. Packed: no object per character. */
+    private val boxes: FloatArray,
+    private val lines: IntArray,
+) {
+    constructor(text: String, boxes: List<RectF?>, lines: IntArray) : this(
+        text,
+        FloatArray(boxes.size * 4).also { a ->
+            for ((i, b) in boxes.withIndex()) {
+                if (b == null) a.fill(Float.NaN, i * 4, i * 4 + 4)
+                else { a[i * 4] = b.left; a[i * 4 + 1] = b.top; a[i * 4 + 2] = b.right; a[i * 4 + 3] = b.bottom }
+            }
+        },
+        lines,
+    )
 
-    fun box(i: Int): RectF? = boxes.getOrNull(i)
+    val length: Int get() = text.length
+    private val count: Int get() = boxes.size / 4
+
+    private fun has(i: Int) = i in 0 until count && !boxes[i * 4].isNaN()
+
+    fun box(i: Int): RectF? = if (has(i)) RectF(boxes[i * 4], boxes[i * 4 + 1], boxes[i * 4 + 2], boxes[i * 4 + 3]) else null
 
     /** The character at (or nearest to) [x],[y] on the same line; -1 when the page has no text there. */
     fun charAt(x: Float, y: Float, slop: Float = 6f): Int {
         var best = -1
         var bestDistance = Float.MAX_VALUE
-        for (i in boxes.indices) {
-            val b = boxes[i] ?: continue
+        for (i in 0 until count) {
+            if (!has(i)) continue
+            val left = boxes[i * 4]; val top = boxes[i * 4 + 1]; val right = boxes[i * 4 + 2]; val bottom = boxes[i * 4 + 3]
             val dy = when {
-                y < b.top -> b.top - y
-                y > b.bottom -> y - b.bottom
+                y < top -> top - y
+                y > bottom -> y - bottom
                 else -> 0f
             }
             if (dy > slop) continue
             val dx = when {
-                x < b.left -> b.left - x
-                x > b.right -> x - b.right
+                x < left -> left - x
+                x > right -> x - right
                 else -> 0f
             }
             val d = dx + dy * 4
@@ -70,8 +91,8 @@ class PageText(val text: String, private val boxes: List<RectF?>, private val li
         if (!isWordChar(text[i])) return i..i
         var start = i
         var end = i
-        while (start > 0 && isWordChar(text[start - 1]) && boxes[start - 1] != null) start--
-        while (end < text.length - 1 && isWordChar(text[end + 1]) && boxes[end + 1] != null) end++
+        while (start > 0 && isWordChar(text[start - 1]) && has(start - 1)) start--
+        while (end < text.length - 1 && isWordChar(text[end + 1]) && has(end + 1)) end++
         return start..end
     }
 
@@ -82,8 +103,8 @@ class PageText(val text: String, private val boxes: List<RectF?>, private val li
     fun rectsOf(range: IntRange): List<RectF> {
         val byLine = linkedMapOf<Int, RectF>()
         for (i in range) {
-            val b = boxes.getOrNull(i) ?: continue
-            val line = lines[i]
+            val b = box(i) ?: continue
+            val line = lines.getOrNull(i) ?: continue
             val r = byLine[line]
             if (r == null) byLine[line] = RectF(b) else r.union(b)
         }
@@ -105,6 +126,29 @@ class PageText(val text: String, private val boxes: List<RectF?>, private val li
         }
         return out
     }
+
+    /** Saved to a small file, so the page's text is taken out of the PDF only once. */
+    fun write(out: java.io.DataOutputStream) {
+        out.writeInt(FORMAT)
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        out.writeInt(bytes.size); out.write(bytes)
+        out.writeInt(boxes.size); for (f in boxes) out.writeFloat(f)
+        out.writeInt(lines.size); for (l in lines) out.writeInt(l)
+    }
+
+    companion object {
+        private const val FORMAT = 1
+
+        /** A page text [write] saved; null for anything else (an old format, a damaged file). */
+        fun read(input: java.io.DataInputStream): PageText? = runCatching {
+            if (input.readInt() != FORMAT) return null
+            val text = String(ByteArray(input.readInt()).also { input.readFully(it) }, Charsets.UTF_8)
+            val boxes = FloatArray(input.readInt()) { input.readFloat() }
+            val lines = IntArray(input.readInt()) { input.readInt() }
+            if (boxes.size != text.length * 4 || lines.size != text.length) return null
+            PageText(text, boxes, lines)
+        }.getOrNull()
+    }
 }
 
 /**
@@ -116,15 +160,20 @@ class PdfDoc private constructor(
     private val file: File,
     private val fd: ParcelFileDescriptor,
     private val renderer: PdfRenderer,
+    /** Where pages' text is kept once taken out (null: not kept). */
+    private val textDir: File?,
 ) : Closeable {
 
     val pageCount: Int = renderer.pageCount
     private val sizes = arrayOfNulls<SizeF>(pageCount)
-    private var closed = false
+    @Volatile private var closed = false
 
     private val boxLock = Any()
     private var box: PDDocument? = null
-    private val texts = HashMap<Int, PageText>()
+    /** The texts used last; a few pages only, the rest are on disk (see [text]). */
+    private val texts = object : LinkedHashMap<Int, PageText>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, PageText>?) = size > 12
+    }
 
     /** Size of page [index] (0-based) in points. */
     fun pageSize(index: Int): SizeF = synchronized(renderer) {
@@ -142,12 +191,57 @@ class PdfDoc private constructor(
         bitmap
     }
 
-    private fun box(): PDDocument = box ?: PDDocument.load(file).also { box = it }
+    /**
+     * PdfBox's open book (fonts, page trees: memory). Up to a few MB of it in
+     * memory, the rest in a scratch file; closed again once it has not been
+     * used for a while (pages' text comes from disk after the first time).
+     */
+    private fun box(): PDDocument {
+        check(!closed) { "closed" }
+        lastUse = android.os.SystemClock.uptimeMillis()
+        // One check every few seconds (started with the first use; a book that
+        // never needs PdfBox gets no thread): closes it after 20 s unused.
+        if (idleTimer == null) {
+            idleTimer = java.util.Timer("pdf-idle", true).also {
+                it.schedule(object : java.util.TimerTask() {
+                    override fun run() = synchronized(boxLock) {
+                        if (box != null && android.os.SystemClock.uptimeMillis() - lastUse > 20_000) {
+                            runCatching { box?.close() }
+                            box = null
+                        }
+                    }
+                }, 5_000, 5_000)
+            }
+        }
+        return box ?: PDDocument.load(file, MemoryUsageSetting.setupMixed(4L * 1024 * 1024)).also { box = it }
+    }
 
-    /** The text of page [index] (0-based); cached. */
+    @Volatile private var lastUse = 0L
+    private var idleTimer: java.util.Timer? = null
+
+    /** Where page [index]'s text is kept; tied to this exact file (another file, other texts). */
+    private fun textFile(index: Int): File? =
+        textDir?.let { File(it, "${file.nameWithoutExtension}-${file.length()}/$index.txt") }
+
+    /**
+     * The text of page [index] (0-based). Taken out of the PDF once (heavy:
+     * PdfBox reads the page's fonts), then kept in a small file, and the last
+     * few pages in memory.
+     */
     fun text(index: Int): PageText = synchronized(boxLock) {
+        val none = PageText("", emptyList(), IntArray(0))
+        if (closed) return none
         texts[index]?.let { return it }
-        val result = runCatching { extract(index) }.getOrElse { PageText("", emptyList(), IntArray(0)) }
+        val saved = textFile(index)
+        saved?.takeIf { it.exists() }?.let { f ->
+            runCatching { java.io.DataInputStream(f.inputStream().buffered()).use { PageText.read(it) } }.getOrNull()
+        }?.let { texts[index] = it; return it }
+        // A failure (low memory, say) is not kept: the next time tries again.
+        val result = runCatching { extract(index) }.getOrNull() ?: return none
+        if (saved != null) runCatching {
+            saved.parentFile?.mkdirs()
+            java.io.DataOutputStream(saved.outputStream().buffered()).use { result.write(it) }
+        }.onFailure { saved.delete() }
         texts[index] = result
         result
     }
@@ -261,8 +355,19 @@ class PdfDoc private constructor(
      * the PDF to mark instead of the shelf copy (the file the book came from);
      * it must have the same pages, or nothing is written.
      */
-    fun writeAnnotated(highlights: List<Highlight>, out: OutputStream, from: java.io.InputStream? = null) {
-        (if (from != null) PDDocument.load(from) else PDDocument.load(file)).use { doc ->
+    fun writeAnnotated(highlights: List<Highlight>, out: OutputStream, from: java.io.InputStream? = null) =
+        // One at a time. Not under [boxLock]: an export takes seconds on a big book,
+        // and the pages' text (turning, selecting, read aloud) must not wait for it;
+        // its working copy is on disk, so the two together stay small in memory.
+        synchronized(exportLock) { writeAnnotatedLocked(highlights, out, from) }
+
+    private val exportLock = Any()
+
+    private fun writeAnnotatedLocked(highlights: List<Highlight>, out: OutputStream, from: java.io.InputStream?) {
+        // The library's working copy of the book goes to a scratch file, not memory:
+        // in memory it took tens of MB, enough to stop the app on a small phone.
+        val scratch = MemoryUsageSetting.setupTempFileOnly()
+        (if (from != null) PDDocument.load(from, scratch) else PDDocument.load(file, scratch)).use { doc ->
             check(doc.numberOfPages == pageCount) { "not the same book" }
             for ((i, page) in doc.pages.withIndex()) {
                 val kept = page.annotations.filterNot { it is PDAnnotationTextMarkup && it.subtype == "Highlight" }
@@ -293,7 +398,9 @@ class PdfDoc private constructor(
                         )
                         subject = h.marker
                         contents = h.text
-                        runCatching { constructAppearances() }
+                        // In the document's scratch file (on disk): without it each look got
+                        // its own 400 KB in memory, ~90 MB for a book's highlights.
+                        runCatching { constructAppearances(doc) }
                     }
                 }
                 page.annotations = kept + added
@@ -310,16 +417,19 @@ class PdfDoc private constructor(
             runCatching { fd.close() }
         }
         synchronized(boxLock) {
+            idleTimer?.cancel()
             runCatching { box?.close() }
             box = null
+            texts.clear()
         }
     }
 
     companion object {
-        fun open(file: File): PdfDoc {
+        /** [textDir]: where pages' text is kept once taken out of the PDF (a cache folder). */
+        fun open(file: File, textDir: File? = null): PdfDoc {
             val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             return try {
-                PdfDoc(file, fd, PdfRenderer(fd))
+                PdfDoc(file, fd, PdfRenderer(fd), textDir)
             } catch (e: Exception) {
                 fd.close()
                 throw e

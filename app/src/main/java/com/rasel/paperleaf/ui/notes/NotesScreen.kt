@@ -47,6 +47,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -97,16 +98,20 @@ fun NotesScreen(book: Book, onBack: () -> Unit, onOpenPage: (Int) -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<Highlight?>(null) }
 
-    Column(Modifier.fillMaxSize().background(p.paper)) {
-        ScreenBar("Notes", onBack)
-        SecondaryTabRow(
+    // Held sideways the screen is low: the tabs go up beside the title, so the
+    // notes get the height (a row of their own took a third of it).
+    val sideways = LocalConfiguration.current.let { it.screenWidthDp > it.screenHeightDp && it.screenWidthDp >= 700 }
+
+    @Composable
+    fun Tabs(modifier: Modifier, divider: Boolean) = SecondaryTabRow(
             selectedTabIndex = tab,
+            modifier = modifier,
             containerColor = p.paper,
             contentColor = p.ink,
             indicator = {
                 TabRowDefaults.SecondaryIndicator(Modifier.tabIndicatorOffset(tab, matchContentSize = false), height = 4.dp, color = Poster.terracotta)
             },
-            divider = { Box(Modifier.fillMaxWidth().height(2.dp).background(p.ink)) },
+            divider = { if (divider) Box(Modifier.fillMaxWidth().height(2.dp).background(p.ink)) },
         ) {
             listOf("HIGHLIGHTS", "BOOKMARKS", "WORDS").forEachIndexed { i, label ->
                 Tab(
@@ -123,6 +128,14 @@ fun NotesScreen(book: Book, onBack: () -> Unit, onOpenPage: (Int) -> Unit) {
                     },
                 )
             }
+        }
+
+    Column(Modifier.fillMaxSize().background(p.paper)) {
+        if (sideways) {
+            ScreenBar("Notes", onBack) { Tabs(Modifier.width(480.dp), divider = false) }
+        } else {
+            ScreenBar("Notes", onBack)
+            Tabs(Modifier.fillMaxWidth(), divider = true)
         }
         when (tab) {
             0 -> EntryList(
@@ -228,9 +241,14 @@ private fun EntryList(
         toast(message)
     }
 
-    Column(Modifier.fillMaxSize()) {
-        if (unit != null) {
-            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 23.dp, top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    // The count and "Copy all" are the list's first row: they scroll away with it.
+    LazyColumn(
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = if (unit != null) 12.dp else 20.dp, bottom = 40.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.fillMaxSize().navigationBarsPadding(),
+    ) {
+        if (unit != null) item(key = "count") {
+            Row(Modifier.fillMaxWidth().padding(end = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                 val count = items.size
                 Text(
                     "$count ${unit.uppercase()}${if (count == 1) "" else "S"}",
@@ -260,11 +278,6 @@ private fun EntryList(
                 )
             }
         }
-        LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            modifier = Modifier.navigationBarsPadding(),
-        ) {
             items(items, key = { it.key }) { e ->
                 RetroBox(Modifier.fillMaxWidth(), shadow = 3.dp, clipContent = false) {
                     val strip = e.accent ?: accent
@@ -316,7 +329,6 @@ private fun EntryList(
                     }
                 }
             }
-        }
     }
 }
 

@@ -54,6 +54,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import kotlin.math.roundToInt
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -144,13 +157,36 @@ fun LibraryScreen(open: (Screen) -> Unit) {
         }
     }
 
+    // The header slides up out of the way as the shelf scrolls down, and comes
+    // back as soon as it scrolls up again (more room for the books).
+    var headerHeight by remember { mutableIntStateOf(0) }
+    var headerOffset by remember { mutableFloatStateOf(0f) }
+    // Back in view whenever the shelf changes (an emptied shelf cannot scroll it back).
+    LaunchedEffect(books?.size, sort) { headerOffset = 0f }
+    val collapse = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                headerOffset = (headerOffset + available.y).coerceIn(-headerHeight.toFloat(), 0f)
+                return Offset.Zero
+            }
+        }
+    }
+    val headerSpace = with(LocalDensity.current) { headerHeight.toDp() }
+
     Box(Modifier.fillMaxSize().background(p.paper)) {
-        Column(Modifier.fillMaxSize()) {
+      Box(Modifier.fillMaxSize().statusBarsPadding().clipToBounds().nestedScroll(collapse)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(0, headerOffset.roundToInt()) }
+                .onSizeChanged { headerHeight = it.height }
+                .background(p.paper)
+                .zIndex(1f),
+        ) {
             // Header
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .statusBarsPadding()
                     .padding(start = 20.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -191,11 +227,12 @@ fun LibraryScreen(open: (Screen) -> Unit) {
                     trackColor = p.paperDark,
                 )
             }
+        }
 
             val list = books
             when {
                 list == null -> Unit
-                list.isEmpty() -> EmptyShelf()
+                list.isEmpty() -> Box(Modifier.padding(top = headerSpace)) { EmptyShelf() }
                 else -> {
                     val sorted = when (sort) {
                         LibrarySort.Recent -> list
@@ -204,7 +241,7 @@ fun LibraryScreen(open: (Screen) -> Unit) {
                     }
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(150.dp),
-                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 24.dp, bottom = 120.dp),
+                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = headerSpace + 24.dp, bottom = 120.dp),
                         horizontalArrangement = Arrangement.spacedBy(20.dp),
                         verticalArrangement = Arrangement.spacedBy(26.dp),
                         modifier = Modifier.fillMaxSize(),
@@ -264,7 +301,10 @@ fun LibraryScreen(open: (Screen) -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     deleting = null
-                    work("Could not delete the book.") { App.repo.deleteBook(book) }
+                    work("Could not delete the book.") {
+                        App.repo.deleteBook(book)
+                        withContext(Dispatchers.IO) { App.library.forgetPageText(book) }
+                    }
                 }) { Text("DELETE", color = p.ink) }
             },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("CANCEL", color = p.ink) } },
